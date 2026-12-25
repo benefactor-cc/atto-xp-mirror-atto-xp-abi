@@ -18,13 +18,20 @@ test "$(git rev-parse HEAD)" = "$ATTO_APPROVED_GUEST_HEAD"
 test "$(git rev-parse HEAD^{tree})" = "$ATTO_APPROVED_GUEST_TREE"
 observed="$(sha256sum "$ATTO_APPROVED_COMPILER_PATH" | cut -d ' ' -f1)"
 test "$observed" = "$ATTO_APPROVED_COMPILER_SHA256"
+: "${ATTO_APPROVED_COMPILER_SOURCE_COMMIT:?reviewed compiler source commit required}"
+: "${ATTO_APPROVED_COMPILER_SOURCE_TREE:?reviewed compiler source tree required}"
+python3 ci/verify_approved_compiler.py \
+  "$ATTO_APPROVED_COMPILER_PATH" "$ATTO_APPROVED_COMPILER_SHA256" \
+  "$ATTO_APPROVED_COMPILER_SOURCE_COMMIT" "$ATTO_APPROVED_COMPILER_SOURCE_TREE"
 # No source crossing organization boundaries. All AttoXP source remains in
 # this repository; the operator must provision the compiler independently.
 make lib
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-"$ATTO_APPROVED_COMPILER_PATH" fixtures/guest_counter_42.atto \
-  >"$tmp/guest.ll" 2>"$tmp/compiler.stderr"
+python3 ci/sealed_compiler_launcher.py \
+  "$ATTO_APPROVED_COMPILER_PATH" "$ATTO_APPROVED_COMPILER_SHA256" \
+  "$ATTO_APPROVED_COMPILER_SOURCE_COMMIT" "$ATTO_APPROVED_COMPILER_SOURCE_TREE" \
+  fixtures/guest_counter_42.atto >"$tmp/guest.ll" 2>"$tmp/compiler.stderr"
 test -s "$tmp/guest.ll"
 test ! -s "$tmp/compiler.stderr"
 clang -Werror -Wno-override-module -x ir -c "$tmp/guest.ll" -o "$tmp/raw.o"

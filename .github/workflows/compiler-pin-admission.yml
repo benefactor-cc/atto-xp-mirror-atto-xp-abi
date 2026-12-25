@@ -1,0 +1,123 @@
+name: AttoXP approved compiler pin security (host policy only)
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  compiler-admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # fixed upstream
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify immutable source revision and toolchain
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          printf 'head=%s\ntree=%s\nrun_id=%s\nattempt=%s\n' \
+            "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          python3 --version
+          sha256sum ci/verify_approved_compiler.py ci/approved-compilers.tsv
+      - name: Run production compiler pin admission tests (no compiler execution)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/compiler_pin_admission_test.py 2>&1 | tee .compiler-pin-test.log
+          grep -Fx 'ATTOXP_COMPILER_PIN_POLICY_ONLY_PASS' .compiler-pin-test.log
+      - name: Execute sealed executable FD replacement, mutation and negative tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tests/sealed_compiler_execution_test.py 2>&1 | tee .compiler-fd-test.log
+          grep -Fx 'ATTOXP_COMPILER_SEALED_FD_EXECUTION_HOST_ONLY_PASS' .compiler-fd-test.log
+      - name: Mutate compiler environment allowlist and require named leak witness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/mutant
+          cp ci/sealed_compiler_launcher.py .build/mutant/launcher.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path(".build/mutant/launcher.py")
+          text=p.read_text()
+          marker='def clean_compiler_env():'
+          assert text.count(marker)==1
+          start=text.index('def clean_compiler_env():')
+          end=text.index('def exec_staged_compiler(', start)
+          original=text[start:end]
+          assert original.count('    return {')==1
+          text=text[:start] + 'def clean_compiler_env():\n    return dict(os.environ)\n\n' + text[end:]
+          p.write_text(text)
+          PY
+          python3 - <<'PY'
+          import importlib.util
+          import os
+          import sys
+          sys.path.insert(0,"ci")
+          from sealed_compiler_launcher import clean_compiler_env
+          spec=importlib.util.spec_from_file_location("mutated_launcher",".build/mutant/launcher.py")
+          mutant=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mutant)
+          os.environ["ATTOXP_TEST_INJECTION"]="malicious-injected-runtime-value"
+          assert "ATTOXP_TEST_INJECTION" not in clean_compiler_env()
+          assert mutant.clean_compiler_env()["ATTOXP_TEST_INJECTION"] == \
+              "malicious-injected-runtime-value"
+          print("ATTOXP_COMPILER_ENV_SOURCE_MUTANT_CAUGHT=PASS")
+          PY
+      - name: Mutate real production pin check and require named counterexample
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .build/mutant
+          cp ci/verify_approved_compiler.py .build/mutant/gate.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path(".build/mutant/gate.py")
+          source = p.read_text()
+          guard = "if identity not in pins:"
+          assert source.count(guard) == 1, "unexpected source revision"
+          p.write_text(source.replace(guard, "if False:"))
+          PY
+          cat > .build/mutant/check.py <<'PY'
+          import hashlib
+          import importlib.util
+          from pathlib import Path
+          import sys
+          import tempfile
+          spec = importlib.util.spec_from_file_location("bad_gate", ".build/mutant/gate.py")
+          gate = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gate)
+          with tempfile.TemporaryDirectory() as temp:
+              binary = Path(temp) / "forged-compiler"
+              binary.write_bytes(b"#!/bin/sh\nexit 5\n")
+              binary.chmod(0o700)
+              digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+              try:
+                  gate.authorize(str(binary), digest, "a"*40, "b"*40,
+                                 Path("ci/approved-compilers.tsv"))
+              except gate.AdmissionError:
+                  sys.exit(0)
+              print("UNAPPROVED_FAKE_COMPILER_ACCEPTED")
+              sys.exit(97)
+          PY
+          set +e
+          output="$(python3 .build/mutant/check.py 2>&1)"
+          code=$?
+          set -e
+          printf '%s\n' "$output"
+          test "$code" -eq 97
+          grep -Fx 'UNAPPROVED_FAKE_COMPILER_ACCEPTED' <<<"$output"
+          echo 'ATTOXP_REVIEWED_PIN_GUARD_REAL_SOURCE_MUTANT=CAUGHT'
+      - name: Confirm no claim of executed AttoLang guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --quiet --exit-code
+          git diff --cached --quiet --exit-code
+          echo 'ATTOXP_GUEST_EXECUTION=NOT_EXECUTED'
